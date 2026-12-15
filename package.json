@@ -1,7 +1,7 @@
 {
   "name": "proyecto-ch-backend-2",
   "version": "1.0.0",
-  "main": "index.js",
+  "main": "src/app.js",
   "scripts": {
     "start": "node src/app.js",
     "dev": "node --watch src/app.js",
@@ -14,19 +14,12 @@
   "description": "",
   "dependencies": {
     "bcrypt": "^6.0.0",
-    "connect-mongo": "^6.0.0",
-    "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "express-handlebars": "^8.0.3",
     "express-rate-limit": "^8.7.1",
-    "express-session": "^1.19.0",
     "firebase-admin": "^14.5.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.6.1",
-    "passport": "^0.7.0",
-    "passport-jwt": "^4.0.1",
-    "passport-local": "^1.0.0"
+    "mongoose": "^9.6.1"
   }
 }

@@ -1,11 +1,5 @@
-import {mostrarEmpresas} from './user.service.js';
+import { mostrarEmpresas } from './user.service.js';
+import { manejar } from '../helper/manejar.js';
 
-export const mostrarEmpresasController = async (req, res) => {
-    try {
-        const empresas = await mostrarEmpresas();
-        res.json(empresas);
-    } catch (error) {
-        console.error('Error al mostrar empresas:', error);
-        res.status(500).json({ message: 'Error al mostrar empresas' });
-    }
-};
+export const mostrarEmpresasController = manejar(async (req, res) =>
+    res.json(await mostrarEmpresas(req.user.uid)));

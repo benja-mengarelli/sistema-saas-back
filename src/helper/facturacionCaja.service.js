@@ -37,9 +37,3 @@ export async function revertirFacturacion({ cajaId, pagos, lineas }, session) {
     const invertido = Object.fromEntries(Object.entries(inc).map(([k, v]) => [k, -v]));
     await aplicarIncrementos(cajaId, invertido, session);
 }
-
-export async function obtenerCajaAbierta(cajaId, empresaId, session) {
-    const caja = await Caja.findOne({ _id: cajaId, empresaId, estado: "abierta" }).session(session);
-    if (!caja) throw new Error("La caja indicada no existe o no está abierta");
-    return caja;
-}
