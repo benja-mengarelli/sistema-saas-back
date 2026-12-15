@@ -1,4 +1,4 @@
-import { procesarCargoCC, registrarPagoCC, finalizarCC } from "../POS/pos.service.js";
+import { procesarCargoCC, registrarPagoCC, finalizarCC, anularCobroCC, devolverProductoCC } from "../POS/pos.service.js";
 import { detalleCC, listarCCAbiertas } from "./cuentaCorriente.service.js"
 import { manejar } from "../helper/manejar.js";
 
@@ -18,3 +18,9 @@ export const postPagoCC = manejar(async (req, res) =>
 
 export const postFinalizarCC = manejar(async (req, res) =>
     enviar(res, await finalizarCC(req.params.empresaId, req.params.cuentaId, req.body)));
+
+export const postAnularCobroCC = manejar(async (req, res) =>
+    enviar(res, await anularCobroCC(req.params.empresaId, req.params.cuentaId, req.user.uid)));
+
+export const postDevolucionCC = manejar(async (req, res) =>
+    enviar(res, await devolverProductoCC(req.params.empresaId, req.params.cuentaId, req.body, req.user.uid)));

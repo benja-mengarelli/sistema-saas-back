@@ -1,19 +1,23 @@
 import mongoose from 'mongoose';
 import { errorHttp } from '../utils/errores.js';
 import { conTransaccion } from '../utils/transaccion.js';
-import { registrarCompra, cerrarVentasDelDia } from '../MovStock/movimientoStock.service.js';
+import { registrarCompra, cerrarVentasDelDia, registrarDevolucionCliente } from '../MovStock/movimientoStock.service.js';
 import {
     construirLineasCompra, validarProductosCompra,
     crearDocumentoCompra, actualizarPrecioCompra,
 } from '../Compras/compra.service.js';
-import { obtenerCajaAbierta, cerrarCaja, calcularResumen } from '../Caja/caja.service.js';
+import { obtenerCajaAbierta, cerrarCaja, calcularResumen, cajaEstaAbierta } from '../Caja/caja.service.js';
 import { descontarStockVenta, reponerStockVenta } from '../Productos/product.service.js'; 
 import {
     buscarVentaPorClave, construirLineasVenta, calcularCobro,
-    lineasParaFacturar, crearDocumentoVenta, obtenerVentaPorId, marcarVentaAnulada, listarVentasDeCaja
-} from '../Ventas/venta.service.js'; 
+    lineasParaFacturar, crearDocumentoVenta, obtenerVentaPorId, marcarVentaAnulada, listarVentasDeCaja,
+    marcarVentaFinalCCAnulada, obtenerVentaPendienteCC,
+} from '../Ventas/venta.service.js';
 import { aplicarFacturacion, revertirFacturacion } from '../helper/facturacionCaja.service.js';
-import { crearCC, obtenerCCAbierta, obtenerCCPorId, agregarCargo, agregarPago, ventasDeCargos, unificarProductos, liquidarVentas, cerrarCC } from '../CtaCorriente/cuentaCorriente.service.js';
+import {
+    crearCC, obtenerCCAbierta, obtenerCCPorId, agregarCargo, agregarPago, ventasDeCargos, unificarProductos,
+    liquidarVentas, cerrarCC, obtenerCCConCobro, reabrirCC, reactivarVentas, recalcularCC,
+} from '../CtaCorriente/cuentaCorriente.service.js';
 
 
 const TIPOS_PAGO = ['EFECTIVO', 'TRANSFERENCIA', 'TARJETA'];
@@ -364,6 +368,107 @@ export async function finalizarCC(empresaId, cuentaId, body = {}) {
         }
         throw error;
     }
+}
+
+// Anula el cobro de una cuenta ya finalizada: la venta final se anula, se descuenta de la caja
+// (tiene que ser la caja abierta, igual que al anular una venta), los pagos se revierten y la
+// cuenta vuelve a quedar abierta debiendo todo lo consumido. El stock no se toca: los productos
+// siguen consumidos por el cliente.
+export async function anularCobroCC(empresaId, cuentaId, anuladaPor) {
+    if (!mongoose.isValidObjectId(cuentaId)) throw errorHttp(400, 'Cuenta corriente inválida');
+
+    try {
+        return await conTransaccion(async (session) => {
+            const cc = await obtenerCCConCobro(empresaId, cuentaId, session);
+            if (!cc) throw errorHttp(404, 'La cuenta corriente no existe');
+            // Reintento después de un timeout: ya quedó abierta
+            if (['ABIERTA', 'PARCIAL'].includes(cc.estado)) return { cuenta: cc, repetida: true };
+            if (cc.estado !== 'SALDADA' || !cc.ventaFinalId) throw errorHttp(409, 'Esta cuenta no tiene un cobro para anular');
+
+            const venta = await marcarVentaFinalCCAnulada(empresaId, cc.ventaFinalId, anuladaPor, session);
+            if (!venta) throw errorHttp(409, 'La venta del cobro no se puede anular');
+
+            // Falla con 409 si la caja del cobro ya está cerrada, y se revierte todo
+            await revertirFacturacion({
+                cajaId: venta.cajaId,
+                pagos: venta.pagos,
+                lineas: lineasParaFacturar(venta.productos, venta.total),
+            }, session);
+
+            await reactivarVentas(cc.cargos.map((c) => c.ventaId), session);
+            await reabrirCC(cc, { ventaId: venta._id, por: anuladaPor }, session);
+            return { cuenta: cc, repetida: false };
+        });
+    } catch (error) {
+        if (error.code === 11000) throw errorHttp(409, 'Ya hay otra cuenta corriente abierta con ese nombre: finalizala o renombrala antes de reabrir esta');
+        throw error;
+    }
+}
+
+// Devuelve (total o parcialmente) un producto de un consumo de una cuenta abierta.
+// Baja el cargo, repone el stock y deja registro de la devolución.
+export async function devolverProductoCC(empresaId, cuentaId, body = {}, por) {
+    if (!mongoose.isValidObjectId(cuentaId)) throw errorHttp(400, 'Cuenta corriente inválida');
+    const clave = validarClave(body.claveIdempotencia);
+    if (!mongoose.isValidObjectId(body.ventaId)) throw errorHttp(400, 'Consumo inválido');
+    if (!mongoose.isValidObjectId(body.producto)) throw errorHttp(400, 'Producto inválido');
+    const cantidad = Number(body.cantidad);
+    if (!Number.isFinite(cantidad) || cantidad <= 0) throw errorHttp(400, 'Cantidad inválida');
+
+    return conTransaccion(async (session) => {
+        const cc = await obtenerCCAbierta(empresaId, cuentaId, session);
+        if (cc.devoluciones.some((d) => d.clave === clave)) return { cuenta: cc, repetido: true };
+
+        const cargo = cc.cargos.find((c) => String(c.ventaId) === String(body.ventaId));
+        const venta = cargo && await obtenerVentaPendienteCC(empresaId, body.ventaId, cc._id, session);
+        if (!venta) throw errorHttp(404, 'Ese consumo no está en la cuenta');
+
+        const linea = venta.productos.find((p) => String(p.producto) === String(body.producto));
+        if (!linea) throw errorHttp(404, 'Ese producto no está en el consumo');
+        if (cantidad > linea.cantidad) throw errorHttp(400, `Solo se pueden devolver hasta ${linea.cantidad}`);
+
+        // Se devuelve al precio al que se cargó, no al precio actual
+        const monto = cantidad === linea.cantidad
+            ? linea.subtotal
+            : redondear2((linea.subtotal * cantidad) / linea.cantidad);
+
+        linea.cantidad = redondear2(linea.cantidad - cantidad);
+        linea.subtotal = redondear2(linea.subtotal - monto);
+        if (linea.cantidad <= 0) venta.productos.pull(linea._id);
+
+        venta.subtotal = redondear2(venta.subtotal - monto);
+        venta.total = redondear2(venta.total - monto);
+        if (venta.productos.length === 0) {
+            venta.estado = 'ANULADO';
+            venta.anulacion = { fecha: new Date(), por };
+            cc.cargos.pull(cargo._id);
+        } else {
+            cargo.monto = redondear2(cargo.monto - monto);
+        }
+
+        recalcularCC(cc);
+        if (cc.totalCargos < cc.totalPagado) {
+            throw errorHttp(409, `La cuenta ya tiene pagos por ${cc.totalPagado}: devolver esto la dejaría con saldo a favor`);
+        }
+
+        // Stock: si la caja de ese consumo sigue abierta, el cierre va a registrar la venta ya
+        // corregida, así que alcanza con reponer. Si ya cerró, la venta quedó en un movimiento
+        // y la devolución necesita su propio movimiento.
+        const items = [{ producto: linea.producto, cantidad }];
+        if (await cajaEstaAbierta(venta.cajaId, session)) {
+            await reponerStockVenta(items, session);
+        } else {
+            await registrarDevolucionCliente({ empresaId, items, origen: { tipo: 'VENTA', referenciaId: venta._id } }, session);
+        }
+
+        cc.devoluciones.push({ clave, ventaId: venta._id, producto: linea.producto, nombre: linea.nombre, cantidad, monto, por });
+        // Sin consumos ni pagos la cuenta queda vacía: se anula para liberar el nombre
+        if (cc.cargos.length === 0 && cc.pagos.length === 0) cc.estado = 'ANULADA';
+
+        await venta.save({ session });
+        await cc.save({ session });
+        return { cuenta: cc, repetido: false };
+    });
 }
 
 /* PAG VENTAS */

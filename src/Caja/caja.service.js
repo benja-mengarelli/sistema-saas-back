@@ -2,11 +2,16 @@ import Caja from "./cajaModel.js";
 import { errorHttp } from '../utils/errores.js';
 import mongoose from "mongoose";
 import Venta from "../Ventas/ventaModel.js"
+import { conAjustePorLinea } from "../Ventas/venta.service.js";
 
 const redondear2 = (n) => Math.round(n * 100) / 100;
 
 export const obtenerCajaAbierta = (empresaId, session = null) =>
     Caja.findOne({ empresaId, estado: 'abierta' }).session(session);
+
+export async function cajaEstaAbierta(cajaId, session = null) {
+    return Boolean(await Caja.exists({ _id: cajaId, estado: 'abierta' }).session(session));
+}
 
 export function calcularResumen(caja) {
     const c = typeof caja.toObject === 'function' ? caja.toObject() : caja;
@@ -97,41 +102,35 @@ export async function detalleCaja(empresaId, cajaId) {
     const caja = await Caja.findOne({ _id: cajaId, empresaId }).lean();
     if (!caja) throw errorHttp(404, 'La caja no existe');
 
-    const filtro = { empresaId, cajaId: caja._id, estado: 'COMPLETADO' };
+    const ventas = await Venta.find({ empresaId, cajaId: caja._id, estado: 'COMPLETADO' })
+        .select('productos total descuento recargo')
+        .lean();
 
-    const [lineas, [resumen]] = await Promise.all([
-        Venta.aggregate([
-            { $match: filtro },
-            { $unwind: '$productos' },
-            {
-                $group: {
-                    _id: { producto: '$productos.producto', tipo: '$productos.tipo', nombre: '$productos.nombre' },
-                    cantidad: { $sum: '$productos.cantidad' },
-                    subtotal: { $sum: '$productos.subtotal' },
-                }
-            },
-            { $project: { _id: 0, producto: '$_id.producto', tipo: '$_id.tipo', nombre: '$_id.nombre', cantidad: 1, subtotal: 1 } },
-            { $sort: { nombre: 1 } },
-        ]),
-        Venta.aggregate([
-            { $match: filtro },
-            {
-                $group: {
-                    _id: null,
-                    ventas: { $sum: 1 },
-                    total: { $sum: '$total' },
-                    descuento: { $sum: '$descuento' },
-                    recargo: { $sum: '$recargo' },
-                }
-            },
-        ]),
-    ]);
+    // Agrupa por producto: subtotal (precio de lista), ajuste (su parte del descuento/recargo) y neto cobrado
+    const porProducto = new Map();
+    const resumen = { ventas: ventas.length, total: 0, descuento: 0, recargo: 0 };
 
-    return {
-        caja,
-        lineas,
-        ventas: resumen
-            ? { ventas: resumen.ventas, total: resumen.total, descuento: resumen.descuento, recargo: resumen.recargo }
-            : { ventas: 0, total: 0, descuento: 0, recargo: 0 },
-    };
+    for (const v of ventas) {
+        resumen.total += v.total;
+        resumen.descuento += v.descuento || 0;
+        resumen.recargo += v.recargo || 0;
+
+        for (const p of conAjustePorLinea(v).productos) {
+            const k = `${p.producto}|${p.tipo}|${p.nombre}`;
+            const l = porProducto.get(k)
+                ?? { producto: p.producto, tipo: p.tipo, nombre: p.nombre, cantidad: 0, subtotal: 0, ajuste: 0, neto: 0 };
+            l.cantidad += p.cantidad;
+            l.subtotal = redondear2(l.subtotal + p.subtotal);
+            l.ajuste = redondear2(l.ajuste + p.ajuste);
+            l.neto = redondear2(l.neto + p.neto);
+            porProducto.set(k, l);
+        }
+    }
+
+    const lineas = [...porProducto.values()].sort((a, b) => a.nombre.localeCompare(b.nombre));
+    resumen.total = redondear2(resumen.total);
+    resumen.descuento = redondear2(resumen.descuento);
+    resumen.recargo = redondear2(resumen.recargo);
+
+    return { caja, lineas, ventas: resumen };
 }

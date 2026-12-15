@@ -30,6 +30,7 @@ router.put(
     '/:empresaId/:pid', 
     requireAuth,
     requireEmpresa(), 
+    requireRole(['admin']), 
     updateProduct
 );
 

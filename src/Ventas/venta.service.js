@@ -19,11 +19,25 @@ export async function marcarVentaAnulada(empresaId, ventaId, anuladaPor, session
     );
 }
 
+// Anula la venta final de una cuenta corriente (la que imputó el cobro a la caja)
+export async function marcarVentaFinalCCAnulada(empresaId, ventaId, anuladaPor, session) {
+    return Venta.findOneAndUpdate(
+        { _id: ventaId, empresaId, estado: 'COMPLETADO', cuentaCorrienteId: { $ne: null } },
+        { $set: { estado: 'ANULADO', anulacion: { fecha: new Date(), por: anuladaPor } } },
+        { session, returnDocument: 'after' }
+    );
+}
+
+export async function obtenerVentaPendienteCC(empresaId, ventaId, cuentaId, session) {
+    return Venta.findOne({ _id: ventaId, empresaId, cuentaCorrienteId: cuentaId, estado: 'PENDIENTE' }).session(session);
+}
+
 export async function listarVentasDeCaja(empresaId, cajaId) {
-    return Venta.find({ empresaId, cajaId, estado: { $in: ['COMPLETADO', 'ANULADO'] } })
+    const ventas = await Venta.find({ empresaId, cajaId, estado: { $in: ['COMPLETADO', 'ANULADO'] } })
         .select('cliente productos pagos total vuelto descuento recargo estado cuentaCorrienteId createdAt')
         .sort({ createdAt: -1 })
         .lean();
+    return ventas.map(conAjustePorLinea);
 }
 
 export const buscarVentaPorClave = (empresaId, claveIdempotencia) =>
@@ -82,18 +96,31 @@ export function calcularCobro({ subtotal, montoACobrar, pagos }) {
     };
 }
 
-// Reparte el total realmente cobrado entre las líneas, para que la facturación
-// por tipo sume lo mismo que los pagos aunque haya redondeo
-export function lineasParaFacturar(lineas, total) {
+// Reparte el total realmente cobrado entre las líneas en proporción a su subtotal.
+// Así un descuento/recargo por redondeo queda imputado a cada producto o alquiler,
+// y la facturación por tipo suma exactamente lo mismo que los pagos.
+// neto = lo cobrado por esa línea; ajuste = neto - subtotal (negativo = descuento).
+export function repartirTotal(lineas, total) {
     const base = lineas.reduce((s, l) => s + l.subtotal, 0);
     let acumulado = 0;
     return lineas.map((l, i) => {
-        const parte = i === lineas.length - 1
+        const neto = i === lineas.length - 1
             ? redondear2(total - acumulado)
             : redondear2(base > 0 ? (l.subtotal * total) / base : 0);
-        acumulado += parte;
-        return { tipo: l.tipo, subtotal: parte };
+        acumulado += neto;
+        return { neto, ajuste: redondear2(neto - l.subtotal) };
     });
+}
+
+export function lineasParaFacturar(lineas, total) {
+    return repartirTotal(lineas, total).map((r, i) => ({ tipo: lineas[i].tipo, subtotal: r.neto }));
+}
+
+// Agrega neto/ajuste a cada línea de una venta (objeto lean). Se calcula al leer con la
+// misma función que se usó al facturar, por eso coincide con lo que se cargó en la caja.
+export function conAjustePorLinea(venta) {
+    const reparto = repartirTotal(venta.productos, venta.total);
+    return { ...venta, productos: venta.productos.map((p, i) => ({ ...p, ...reparto[i] })) };
 }
 
 export async function crearDocumentoVenta(data, session) {

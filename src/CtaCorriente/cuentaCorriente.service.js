@@ -70,6 +70,33 @@ export async function cerrarCC(cc, ventaFinalId, session) {
     return cc.save({ session });
 }
 
+export async function obtenerCCConCobro(empresaId, cuentaId, session) {
+    return CuentaCorriente.findOne({ _id: cuentaId, empresaId }).session(session);
+}
+
+// Deshace el cobro: los pagos pasan al historial y la cuenta vuelve a deber todo lo consumido
+export async function reabrirCC(cc, { ventaId, por }, session) {
+    cc.cobrosAnulados.push({
+        ventaId,
+        pagos: cc.pagos.map((p) => ({ tipoPago: p.tipoPago, monto: p.monto, fecha: p.fecha })),
+        por,
+    });
+    cc.pagos = [];
+    cc.ventaFinalId = undefined;
+    cc.estado = 'ABIERTA';
+    recalcularCC(cc);
+    return cc.save({ session });
+}
+
+// Las ventas de cada cargo vuelven de LIQUIDADO a PENDIENTE (siguen siendo deuda de la cuenta)
+export async function reactivarVentas(ids, session) {
+    await Venta.updateMany(
+        { _id: { $in: ids }, estado: 'LIQUIDADO' },
+        { $set: { estado: 'PENDIENTE' } },
+        { session }
+    );
+}
+
 export async function listarCCAbiertas(empresaId) {
     return CuentaCorriente.find({ empresaId, estado: { $in: ABIERTAS } })
         .select('cliente totalCargos totalPagado saldo estado updatedAt')

@@ -3,14 +3,14 @@ import mongoose from 'mongoose';
 const productSchema = new mongoose.Schema({
     empresaId: { type: String, required: true, index: true },
 
-    nombre: { type: String, required: true },
+    nombre: { type: String, required: true, trim: true },
 
     tipo: { type: String, enum: ["PRODUCTO", "SERVICIO", "ALQUILER", "COMBO"], required: true },
 
-    precioCompra: { type: Number, default: 0 },
-    precioVenta: { type: Number, required: true },
+    precioCompra: { type: Number, default: 0, min: 0 },
+    precioVenta: { type: Number, required: true, min: 0 },
 
-    categoria: String,
+    categoria: { type: String, trim: true },
 
     stockeable: { type: Boolean, required: true, default: false },
     stock: { type: Number, default: 0 },
