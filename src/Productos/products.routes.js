@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getProducts, getProductById, createProduct, updateProduct, deleteProduct, filterProducts } from "./product.controller.js";
+import { getProducts, getProductById, createProduct, updateProduct, updateProductsBulk, deleteProduct } from "./product.controller.js";
 import { requireAuth, requireRole, requireEmpresa } from '../middlewares/auth.js';
 
 const router = Router();
@@ -24,6 +24,15 @@ router.post(
     requireEmpresa(), 
     requireRole(['admin']), 
     createProduct
+);
+
+// Edición en lote: { cambios: [{ id, nombre?, precioVenta?, categoria? }] }
+router.patch(
+    '/:empresaId',
+    requireAuth,
+    requireEmpresa(),
+    requireRole(['admin']),
+    updateProductsBulk
 );
 
 router.put(

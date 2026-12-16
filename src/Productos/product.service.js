@@ -3,6 +3,7 @@ import Product from './productModel.js';
 import FamiliaProductos from './familia_productosModel.js';
 import { errorHttp } from '../utils/errores.js';
 import { explotarItems } from '../helper/explotarProductos.js';
+import { conTransaccion } from '../utils/transaccion.js';
 
 const ACTIVO = { $ne: false }; // incluye docs viejos que no tienen el campo
 const escapar = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -87,6 +88,61 @@ export const updateProduct = async (empresaId, pid, productData) => {
         { $set: cambios },
         { new: true, runValidators: true }
     );
+};
+
+// Edición en lote (modo edición de la pantalla de productos): solo nombre, precio de venta y categoría.
+// Se valida todo antes de escribir: si una fila está mal, no se guarda ninguna.
+const MAX_LOTE = 500;
+
+function cambiosDeFila(c, i) {
+    const fila = `Fila ${i + 1}`;
+    validarId(c?.id);
+    const set = {};
+    const unset = {};
+
+    if (c.nombre !== undefined) {
+        if (typeof c.nombre !== 'string' || !c.nombre.trim()) throw errorHttp(400, `${fila}: el nombre es obligatorio`);
+        set.nombre = c.nombre.trim();
+    }
+    if (c.precioVenta !== undefined) {
+        const precio = typeof c.precioVenta === 'string' && c.precioVenta.trim() === '' ? NaN : Number(c.precioVenta);
+        if (c.precioVenta === null || !Number.isFinite(precio) || precio < 0) {
+            throw errorHttp(400, `${fila}: el precio de venta no es válido`);
+        }
+        set.precioVenta = precio;
+    }
+    if (c.categoria !== undefined) {
+        if (c.categoria !== null && typeof c.categoria !== 'string') throw errorHttp(400, `${fila}: categoría inválida`);
+        const categoria = c.categoria?.trim();
+        if (categoria) set.categoria = categoria;
+        else unset.categoria = '';
+    }
+    if (!Object.keys(set).length && !Object.keys(unset).length) throw errorHttp(400, `${fila}: no hay cambios`);
+
+    const update = {};
+    if (Object.keys(set).length) update.$set = set;
+    if (Object.keys(unset).length) update.$unset = unset;
+    return { id: String(c.id), update };
+}
+
+export const updateProductsBulk = async (empresaId, cambios) => {
+    if (!Array.isArray(cambios) || cambios.length === 0) throw errorHttp(400, 'No hay cambios para guardar');
+    if (cambios.length > MAX_LOTE) throw errorHttp(400, `Como máximo ${MAX_LOTE} productos por vez`);
+
+    const filas = cambios.map(cambiosDeFila);
+    const ids = filas.map((f) => f.id);
+    if (new Set(ids).size !== ids.length) throw errorHttp(400, 'Hay productos repetidos en los cambios');
+
+    return conTransaccion(async (session) => {
+        const existentes = await Product.countDocuments({ _id: { $in: ids }, empresaId, activo: ACTIVO }).session(session);
+        if (existentes !== ids.length) throw errorHttp(404, 'Algún producto no existe o fue eliminado: recargá la lista');
+
+        await Product.bulkWrite(
+            filas.map((f) => ({ updateOne: { filter: { _id: f.id, empresaId }, update: f.update } })),
+            { session }
+        );
+        return { actualizados: filas.length };
+    });
 };
 
 // Borrado lógico. No deja eliminar un producto que forma parte de un combo activo.

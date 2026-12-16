@@ -29,6 +29,13 @@ export const updateProduct = async (req, res) => {
     } catch (error) { responderError(res, error); }
 };
 
+export const updateProductsBulk = async (req, res) => {
+    try {
+        const { empresaId } = req.params;
+        res.json(await productService.updateProductsBulk(empresaId, req.body?.cambios));
+    } catch (error) { responderError(res, error); }
+};
+
 export const deleteProduct = async (req, res) => {
     try {
         const { empresaId, pid } = req.params;
