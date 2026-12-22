@@ -152,7 +152,7 @@ assert.equal(f.venta.afecta_stock, false);
 assert.equal(n(f.venta.ajuste), -1000);
 assert.equal(f.venta.items.reduce((s, i) => s + n(i.neto), 0), 10000);
 const cs = await cuenta();
-assert.deepEqual([cs.estado, n(cs.total_cargos), n(cs.saldo)], ['SALDADA', 11000, 1000]);
+assert.deepEqual([cs.estado, n(cs.total_cargos), n(cs.saldo)], ['SALDADA', 11000, 0]);   // el descuento quedó en la venta final: no debe nada
 ok('finalizar: venta final con los pagos, ajuste repartido, cuenta SALDADA y cargos LIQUIDADOS');
 
 let res = await uno(`select * from cajas_resumen where caja_id = $1`, [CAJA]);
