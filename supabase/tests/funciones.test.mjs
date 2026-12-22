@@ -1,0 +1,242 @@
+// Prueba de las funciones (npm run test:db): un día completo de un local, llamando
+// a las funciones exactamente como lo va a hacer el front.
+import assert from 'node:assert/strict';
+import { crearBase, ok } from './_base.mjs';
+
+const { q, uno, rpc, falla, db } = await crearBase();
+const n = (v) => Number(v);
+let k = 0;
+const clave = () => `clave-prueba-${String(++k).padStart(4, '0')}`;
+const stockDe = async (id) => n((await uno(`select stock from productos where id = $1`, [id])).stock);
+
+const U1 = '11111111-1111-1111-1111-111111111111';
+const U2 = '22222222-2222-2222-2222-222222222222';
+await q(`insert into auth.users values ($1), ($2)`, [U1, U2]);
+
+console.log('1. Empresa y operadores');
+const E = await rpc(U1, 'crear_empresa', ['Club Telefono', 'club_telefono']);
+await falla(rpc(U1, 'crear_empresa', ['Otro', 'club_telefono']), 'PT409');
+ok('la cuenta crea su empresa y queda como miembro; el identificador no se repite');
+const E2 = await rpc(U2, 'crear_empresa', ['Otra', 'otra']);
+
+await falla(rpc(U1, 'guardar_operador', [E, null, null, 'Agus', 'cajero', '2222']), 'PT400', /primer operador/);
+const ENC = await rpc(U1, 'guardar_operador', [E, null, null, 'Benja', 'encargado', '1111']);
+await falla(rpc(U1, 'guardar_operador', [E, null, null, 'Otro', 'encargado', '9999']), 'PT401');
+ok('el primer operador lo crea la cuenta sin turno (y tiene que ser encargado); los siguientes, no');
+await falla(rpc(U2, 'guardar_operador', [E, null, null, 'Intruso', 'encargado', '1234']), 'PT401');
+ok('otra cuenta no puede meterse a crear operadores');
+
+const turno = async (pin, uid = U1, empresa = E) => (await rpc(uid, 'iniciar_turno', [empresa, pin]))?.sesion;
+const S_ENC = await turno('1111');
+assert.ok(S_ENC && S_ENC.length === 48);
+const CAJ = await rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Agus', 'cajero', '2222']);
+await rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Lu', 'mozo', '3333']);
+await falla(rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Repe', 'mozo', '2222']), 'PT409', /PIN ya lo usa/);
+await falla(rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Corto', 'mozo', '12']), 'PT400', /4 a 6/);
+ok('el encargado crea cajero y mozo; PIN repetido o corto se rechaza');
+const S_CAJ = await turno('2222');
+const S_MOZO = await turno('3333');
+
+assert.equal(await rpc(U1, 'iniciar_turno', [E, '0000']), null);
+ok('un PIN incorrecto devuelve null (no error)');
+await falla(rpc(U2, 'abrir_caja', [S_CAJ, 0]), 'PT401');
+ok('el token de turno no sirve desde otra cuenta');
+await falla(turno('1111', U2), 'PT403');
+ok('una cuenta no puede iniciar turno en una empresa ajena');
+
+console.log('\n2. Catálogo');
+await falla(rpc(U1, 'guardar_categoria', [S_CAJ, null, 'Bebidas']), 'PT403', /autorización/);
+const BEB = await rpc(U1, 'guardar_categoria', [S_ENC, null, 'Bebidas']);
+const ALC = await rpc(U1, 'guardar_categoria', [S_ENC, null, 'Alcohol', BEB]);
+await falla(rpc(U1, 'guardar_categoria', [S_ENC, null, 'Cervezas', ALC]), 'P0001', /2 niveles/);
+await falla(rpc(U1, 'guardar_categoria', [S_ENC, null, 'bebidas']), 'PT409');
+ok('categorías: solo encargado, 2 niveles, sin nombres repetidos');
+
+const crear = (datos, s = S_ENC) => rpc(U1, 'crear_producto', [s, datos]);
+const STELLA = (await crear({ nombre: 'Stella', tipo: 'REVENTA', categoria_id: ALC, precio_venta: 3000, controla_stock: true, stock: 10 })).id;
+const PAN = (await crear({ nombre: 'Pan', tipo: 'INSUMO', controla_stock: true, stock: 50 })).id;
+const MED = (await crear({ nombre: 'Medallón', tipo: 'INSUMO', controla_stock: true, stock: 20, unidad: 'UNIDAD' })).id;
+const BURGER = (await crear({ nombre: 'Hamburguesa', tipo: 'ELABORADO', precio_venta: 8000,
+    componentes: [{ componente_id: PAN, cantidad: 1 }, { componente_id: MED, cantidad: 1 }] })).id;
+const COMBO = (await crear({ nombre: 'Combo burger', tipo: 'COMBO', precio_venta: 10000,
+    componentes: [{ componente_id: BURGER, cantidad: 1 }, { componente_id: STELLA, cantidad: 1 }] })).id;
+const CANCHA = (await crear({ nombre: 'Cancha', tipo: 'ALQUILER', precio_venta: 20000 })).id;
+await falla(crear({ nombre: 'Combo vacío', tipo: 'COMBO', precio_venta: 1 }), 'PT400', /componente/);
+await falla(crear({ nombre: 'Raro', tipo: 'ALQUILER', controla_stock: true }), 'PT400', /sin_stock_propio/);
+await falla(crear({ nombre: 'X', tipo: 'REVENTA' }, S_CAJ), 'PT403');
+const movInicial = await uno(`select count(*) from movimientos_stock where tipo = 'AJUSTE' and empresa_id = $1`, [E]);
+assert.equal(n(movInicial.count), 3);
+ok('productos de cada tipo con componentes; el stock inicial queda como ajuste; validaciones');
+
+console.log('\n3. Caja y ventas');
+const vender = (items, pagos, monto = null, s = S_CAJ, c = clave()) => rpc(U1, 'registrar_venta', [s, c, items, pagos, monto]);
+await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'EFECTIVO', monto: 3000 }]), 'PT409', /caja abierta/);
+const CAJA = (await rpc(U1, 'abrir_caja', [S_CAJ, 1000])).id;
+await falla(rpc(U1, 'abrir_caja', [S_CAJ, 0]), 'PT409', /Ya hay una caja/);
+ok('sin caja no se vende; una sola caja abierta');
+
+// 1 Combo (10000) + 1 Cancha (20000) = 30000, cobrado 29000; paga 10000 efectivo + 20000 tarjeta → vuelto 1000
+const c1 = clave();
+const r1 = await vender([{ producto_id: COMBO, cantidad: 1 }, { producto_id: CANCHA, cantidad: 1 }],
+    [{ medio: 'EFECTIVO', monto: 10000 }, { medio: 'TARJETA', monto: 20000 }], 29000, S_CAJ, c1);
+assert.equal(n(r1.vuelto), 1000);
+assert.equal(n(r1.venta.total), 29000);
+assert.equal(n(r1.venta.ajuste), -1000);
+const it = Object.fromEntries(r1.venta.items.map((i) => [i.nombre, n(i.ajuste)]));
+assert.deepEqual(it, { 'Cancha': -666.67, 'Combo burger': -333.33 });
+const pagos1 = Object.fromEntries(r1.venta.pagos.map((p) => [p.medio, n(p.monto)]));
+assert.deepEqual(pagos1, { EFECTIVO: 9000, TARJETA: 20000 });
+ok('venta con redondeo: vuelto, ajuste repartido por línea y efectivo guardado sin el vuelto');
+assert.deepEqual([await stockDe(STELLA), await stockDe(PAN), await stockDe(MED)], [9, 49, 19]);
+assert.equal(r1.stock.length, 3);
+ok('el combo descuenta sus componentes, y el elaborado los suyos (Stella, Pan, Medallón)');
+ok('la respuesta trae solo los 3 stocks que cambiaron');
+
+const rep = await vender([{ producto_id: STELLA, cantidad: 5 }], [{ medio: 'EFECTIVO', monto: 15000 }], null, S_CAJ, c1);
+assert.equal(rep.repetida, true);
+assert.equal(await stockDe(STELLA), 9);
+ok('reintento con la misma clave: devuelve la venta original, no duplica');
+
+await falla(vender([{ producto_id: STELLA, cantidad: 20 }], [{ medio: 'EFECTIVO', monto: 60000 }]), 'PT409', /stock suficiente de "Stella"/);
+await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'EFECTIVO', monto: 2000 }]), 'PT400', /faltan 1000/);
+await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'TARJETA', monto: 5000 }]), 'PT400', /vuelto/);
+await falla(vender([{ producto_id: PAN, cantidad: 1 }], [{ medio: 'EFECTIVO', monto: 0 }]), 'PT400', /no se vende/);
+await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'CHEQUE', monto: 3000 }]), 'PT400');
+assert.equal(await stockDe(STELLA), 9);
+ok('sin stock, pago corto, vuelto con tarjeta, insumo o medio inválido: rechazado y sin tocar nada');
+
+await falla(rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id]), 'PT403', /autorización/);
+await falla(rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id, '2222']), 'PT403', /no es válido/);
+const an = await rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id, '1111']);
+assert.equal(an.venta.estado, 'ANULADO');
+assert.deepEqual([await stockDe(STELLA), await stockDe(PAN), await stockDe(MED)], [10, 50, 20]);
+const aud = await uno(`select operador_id, autorizado_por from auditoria where accion = 'venta.anular'`);
+assert.equal(aud.autorizado_por, ENC);
+ok('anular: el mozo necesita el PIN de un encargado; el stock vuelve y la auditoría guarda quién autorizó');
+assert.equal((await rpc(U1, 'anular_venta', [S_ENC, r1.venta.id])).repetida, true);
+ok('anular dos veces no hace nada');
+
+await vender([{ producto_id: STELLA, cantidad: 2 }], [{ medio: 'EFECTIVO', monto: 6000 }]);   // 6000 en efectivo justo
+
+console.log('\n4. Cuenta corriente');
+const cargar = (items, cuenta, cliente, c = clave()) => rpc(U1, 'cargar_cc', [S_MOZO, c, items, cuenta, cliente]);
+const g1 = await cargar([{ producto_id: BURGER, cantidad: 1 }], null, 'Juan');
+const CC = g1.cuenta.id;
+await cargar([{ producto_id: STELLA, cantidad: 2 }], CC, null);
+await falla(cargar([{ producto_id: STELLA, cantidad: 1 }], null, 'JUAN'), 'PT409', /Ya hay una cuenta abierta/);
+const cuenta = async () => uno(`select * from cuentas_corrientes_resumen where id = $1`, [CC]);
+assert.equal(n((await cuenta()).total_cargos), 14000);
+assert.deepEqual([await stockDe(STELLA), await stockDe(PAN)], [6, 49]);
+ok('el mozo carga consumos a una cuenta nueva y a una existente; el stock sale en el momento');
+
+const pagar = (medio, monto, s = S_CAJ) => rpc(U1, 'pagar_cc', [s, CC, clave(), medio, monto]);
+await falla(pagar('EFECTIVO', 5000, S_MOZO), 'PT403');
+await pagar('EFECTIVO', 5000);
+await falla(pagar('EFECTIVO', 20000), 'PT400', /supera el saldo/);
+assert.equal((await cuenta()).estado_visible, 'PARCIAL');
+ok('pago parcial (el mozo no cobra); no se puede pagar más que el saldo; queda PARCIAL');
+
+const consumoStella = (await uno(`select v.id from ventas v join venta_items i on i.venta_id = v.id
+    where v.cuenta_corriente_id = $1 and i.producto_id = $2`, [CC, STELLA])).id;
+const dev = await rpc(U1, 'devolver_cc', [S_CAJ, CC, clave(), consumoStella, STELLA, 1]);
+assert.equal(n(dev.cuenta.total_cargos), 11000);
+assert.equal(await stockDe(STELLA), 7);
+ok('devolución parcial: baja la deuda y el stock vuelve');
+
+const fin = (monto, c = clave()) => rpc(U1, 'finalizar_cc', [S_CAJ, CC, c, monto]);
+await falla(fin(10000), 'PT400', /Faltan 5000/);
+await pagar('TRANSFERENCIA', 5000);
+const f = await fin(10000);   // 11000 consumido, cobra 10000 (redondeo -1000)
+assert.equal(f.venta.estado, 'COMPLETADO');
+assert.equal(f.venta.afecta_stock, false);
+assert.equal(n(f.venta.ajuste), -1000);
+assert.equal(f.venta.items.reduce((s, i) => s + n(i.neto), 0), 10000);
+const cs = await cuenta();
+assert.deepEqual([cs.estado, n(cs.total_cargos), n(cs.saldo)], ['SALDADA', 11000, 1000]);
+ok('finalizar: venta final con los pagos, ajuste repartido, cuenta SALDADA y cargos LIQUIDADOS');
+
+let res = await uno(`select * from cajas_resumen where caja_id = $1`, [CAJA]);
+assert.deepEqual([n(res.cobrado_efectivo), n(res.cobrado_transferencia), n(res.cobrado_tarjeta)], [11000, 5000, 0]);
+ok('la caja suma la venta de 6000 + los pagos de la cuenta (la venta anulada no cuenta)');
+
+await falla(rpc(U1, 'anular_cobro_cc', [S_CAJ, CC]), 'PT403');
+const ac = await rpc(U1, 'anular_cobro_cc', [S_ENC, CC]);
+assert.deepEqual([ac.cuenta.estado, n(ac.cuenta.total_cargos), n(ac.cuenta.total_pagado)], ['ABIERTA', 11000, 0]);
+res = await uno(`select * from cajas_resumen where caja_id = $1`, [CAJA]);
+assert.deepEqual([n(res.cobrado_efectivo), n(res.cobrado_transferencia)], [6000, 0]);
+assert.equal((await rpc(U1, 'anular_cobro_cc', [S_ENC, CC])).repetida, true);
+ok('anular cobro (encargado): la cuenta vuelve a ABIERTA con todo el saldo y la caja se revierte');
+
+await pagar('EFECTIVO', 4000);
+const consumoBurger = (await uno(`select v.id from ventas v join venta_items i on i.venta_id = v.id
+    where v.cuenta_corriente_id = $1 and i.producto_id = $2 and v.estado = 'PENDIENTE'`, [CC, BURGER])).id;
+await falla(rpc(U1, 'devolver_cc', [S_CAJ, CC, clave(), consumoBurger, BURGER, 1]), 'PT409', /pagos por 4000/);
+assert.equal(n((await cuenta()).total_cargos), 11000);
+assert.equal(await stockDe(PAN), 49);
+ok('una devolución que dejaría saldo a favor se rechaza y no cambia nada');
+
+console.log('\n5. Cierre de caja');
+await rpc(U1, 'movimiento_caja', [S_CAJ, 'EGRESO', 'EFECTIVO', 500, 'hielo']);
+// En el cajón: 1000 inicial + 6000 venta − 500 hielo = 6500. Queda 4500 y se retiran 2000 → sin diferencia
+const cierre = await rpc(U1, 'cerrar_caja', [S_CAJ, 4500, 2000]);
+assert.deepEqual([n(cierre.efectivo_esperado), n(cierre.diferencia), cierre.estado], [4500, 0, 'cerrada']);
+const vendidoCierre = await q(`select p.nombre, mi.cantidad from movimiento_items mi
+    join movimientos_stock m on m.id = mi.movimiento_id join productos p on p.id = mi.producto_id
+    where m.tipo = 'VENTA' and m.origen_id = $1 order by p.nombre`, [CAJA]);
+assert.deepEqual(vendidoCierre.map((r) => [r.nombre, n(r.cantidad)]), [['Medallón', -1], ['Pan', -1], ['Stella', -3]]);
+ok('cerrar: efectivo esperado y diferencia; un movimiento VENTA con lo que salió (sin lo anulado ni lo devuelto)');
+await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'EFECTIVO', monto: 3000 }]), 'PT409');
+ok('con la caja cerrada no se vende');
+
+const consumoStella2 = (await uno(`select v.id from ventas v join venta_items i on i.venta_id = v.id
+    where v.cuenta_corriente_id = $1 and i.producto_id = $2 and v.estado = 'PENDIENTE'`, [CC, STELLA])).id;
+await rpc(U1, 'devolver_cc', [S_CAJ, CC, clave(), consumoStella2, STELLA, 1]);
+const devMov = await uno(`select count(*) from movimientos_stock where tipo = 'DEVOLUCION' and origen_id = $1`, [consumoStella2]);
+assert.equal(n(devMov.count), 1);
+ok('una devolución de un consumo de una caja ya cerrada deja un movimiento DEVOLUCION');
+
+console.log('\n6. Catálogo, conteo y compras');
+await falla(rpc(U1, 'actualizar_productos', [S_ENC, [{ id: STELLA, precio_venta: 3500 }, { id: CANCHA, nombre: ' ' }]]), 'PT400', /Fila 2/);
+assert.equal(n((await uno(`select precio_venta from productos where id = $1`, [STELLA])).precio_venta), 3000);
+const up = await rpc(U1, 'actualizar_productos', [S_ENC, [{ id: STELLA, precio_venta: 3500, nombre: 'Stella 1L' }, { id: CANCHA, categoria_id: null }]]);
+assert.equal(up.actualizados, 2);
+ok('modo edición: todo o nada');
+
+await falla(rpc(U1, 'eliminar_producto', [S_ENC, PAN]), 'PT409', /Hamburguesa/);
+await rpc(U1, 'eliminar_producto', [S_ENC, CANCHA]);
+ok('no se elimina un componente en uso; el resto se elimina (borrado lógico)');
+
+await falla(rpc(U1, 'ajustar_stock', [S_CAJ, [{ producto_id: STELLA, stock_contado: 5 }]]), 'PT403');
+const aj = await rpc(U1, 'ajustar_stock', [S_ENC, [{ producto_id: STELLA, stock_contado: 5 }, { producto_id: PAN, stock_contado: 49 }]]);
+assert.equal(aj.ajustados, 1);
+assert.equal(await stockDe(STELLA), 5);
+ok('conteo: solo encargado; ajusta lo que cambió');
+
+const compra = await rpc(U1, 'registrar_compra', [S_ENC, { nombre: 'Panadería' },
+    [{ producto_id: PAN, cantidad: 10, costo_unitario: 100, actualizar_precio_compra: true }, { descripcion: 'Bolsas', cantidad: 1, costo_unitario: 500 }],
+    [{ medio: 'EFECTIVO', monto: 1500 }]]);
+assert.equal(await stockDe(PAN), 59);
+assert.equal(n((await uno(`select precio_compra from productos where id = $1`, [PAN])).precio_compra), 100);
+assert.equal(n((await uno(`select total from compras where id = $1`, [compra])).total), 1500);
+await falla(rpc(U1, 'registrar_compra', [S_ENC, {}, [{ producto_id: COMBO, cantidad: 1, costo_unitario: 1 }]]), 'PT400');
+ok('compra: suma stock, actualiza el costo, acepta ítems libres y rechaza combos');
+
+console.log('\n7. Turnos y seguridad');
+await q(`update privado.turnos set expira_en = now() - interval '1 minute' where operador_id = $1`, [CAJ]);
+await falla(rpc(U1, 'abrir_caja', [S_CAJ, 0]), 'PT401', /venció/);
+ok('turno vencido: pide el PIN de nuevo');
+await rpc(U1, 'guardar_operador', [E, S_ENC, CAJ, 'Agus', 'cajero', null, false]);
+assert.equal(await rpc(U1, 'iniciar_turno', [E, '2222']), null);
+ok('operador dado de baja: su PIN deja de funcionar');
+await q(`delete from privado.intentos_pin`);   // arrancar el conteo de cero
+for (let i = 0; i < 5; i++) await rpc(U1, 'iniciar_turno', [E, '0000']);
+await falla(rpc(U1, 'iniciar_turno', [E, '1111']), 'PT429');
+ok('5 PIN incorrectos en un minuto: hay que esperar');
+await db.exec('set role authenticated');
+await falla(db.query(`select privado.hmac_pin('1')`), null, /permission denied/);
+await db.exec('reset role');
+ok('el front no puede llamar a las funciones internas');
+assert.equal((await rpc(U2, 'iniciar_turno', [E2, '1111'])), null);
+ok('el PIN de una empresa no abre turno en otra');
+
+console.log('\nTODO OK');
