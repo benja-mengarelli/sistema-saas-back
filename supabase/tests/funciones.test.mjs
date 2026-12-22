@@ -29,6 +29,11 @@ ok('otra cuenta no puede meterse a crear operadores');
 const turno = async (pin, uid = U1, empresa = E) => (await rpc(uid, 'iniciar_turno', [empresa, pin]))?.sesion;
 const S_ENC = await turno('1111');
 assert.ok(S_ENC && S_ENC.length === 48);
+// Las acciones de encargado piden SIEMPRE el PIN de un encargado (aunque el turno sea suyo)
+await falla(rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Agus', 'cajero', '2222']), 'PT428', /PIN de un encargado/);
+assert.equal(await rpc(U1, 'confirmar_encargado', [S_ENC, '9999']), null);
+assert.equal((await rpc(U1, 'confirmar_encargado', [S_ENC, '1111'])).encargado, 'Benja');
+ok('acción de encargado sin confirmar → 428; con el PIN del encargado queda confirmada 90 segundos');
 const CAJ = await rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Agus', 'cajero', '2222']);
 await rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Lu', 'mozo', '3333']);
 await falla(rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Repe', 'mozo', '2222']), 'PT409', /PIN ya lo usa/);
@@ -45,7 +50,7 @@ await falla(turno('1111', U2), 'PT403');
 ok('una cuenta no puede iniciar turno en una empresa ajena');
 
 console.log('\n2. Catálogo');
-await falla(rpc(U1, 'guardar_categoria', [S_CAJ, null, 'Bebidas']), 'PT403', /autorización/);
+await falla(rpc(U1, 'guardar_categoria', [S_CAJ, null, 'Bebidas']), 'PT428', /PIN de un encargado/);
 const BEB = await rpc(U1, 'guardar_categoria', [S_ENC, null, 'Bebidas']);
 const ALC = await rpc(U1, 'guardar_categoria', [S_ENC, null, 'Alcohol', BEB]);
 await falla(rpc(U1, 'guardar_categoria', [S_ENC, null, 'Cervezas', ALC]), 'P0001', /2 niveles/);
@@ -63,7 +68,7 @@ const COMBO = (await crear({ nombre: 'Combo burger', tipo: 'COMBO', precio_venta
 const CANCHA = (await crear({ nombre: 'Cancha', tipo: 'ALQUILER', precio_venta: 20000 })).id;
 await falla(crear({ nombre: 'Combo vacío', tipo: 'COMBO', precio_venta: 1 }), 'PT400', /componente/);
 await falla(crear({ nombre: 'Raro', tipo: 'ALQUILER', controla_stock: true }), 'PT400', /sin_stock_propio/);
-await falla(crear({ nombre: 'X', tipo: 'REVENTA' }, S_CAJ), 'PT403');
+await falla(crear({ nombre: 'X', tipo: 'REVENTA' }, S_CAJ), 'PT428');
 const movInicial = await uno(`select count(*) from movimientos_stock where tipo = 'AJUSTE' and empresa_id = $1`, [E]);
 assert.equal(n(movInicial.count), 3);
 ok('productos de cada tipo con componentes; el stock inicial queda como ajuste; validaciones');
@@ -105,7 +110,7 @@ await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'CHEQUE', m
 assert.equal(await stockDe(STELLA), 9);
 ok('sin stock, pago corto, vuelto con tarjeta, insumo o medio inválido: rechazado y sin tocar nada');
 
-await falla(rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id]), 'PT403', /autorización/);
+await falla(rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id]), 'PT428', /PIN de un encargado/);
 await falla(rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id, '2222']), 'PT403', /no es válido/);
 const an = await rpc(U1, 'anular_venta', [S_MOZO, r1.venta.id, '1111']);
 assert.equal(an.venta.estado, 'ANULADO');
@@ -130,7 +135,7 @@ assert.deepEqual([await stockDe(STELLA), await stockDe(PAN)], [6, 49]);
 ok('el mozo carga consumos a una cuenta nueva y a una existente; el stock sale en el momento');
 
 const pagar = (medio, monto, s = S_CAJ) => rpc(U1, 'pagar_cc', [s, CC, clave(), medio, monto]);
-await falla(pagar('EFECTIVO', 5000, S_MOZO), 'PT403');
+await falla(pagar('EFECTIVO', 5000, S_MOZO), 'PT428');
 await pagar('EFECTIVO', 5000);
 await falla(pagar('EFECTIVO', 20000), 'PT400', /supera el saldo/);
 assert.equal((await cuenta()).estado_visible, 'PARCIAL');
@@ -159,7 +164,7 @@ let res = await uno(`select * from cajas_resumen where caja_id = $1`, [CAJA]);
 assert.deepEqual([n(res.cobrado_efectivo), n(res.cobrado_transferencia), n(res.cobrado_tarjeta)], [11000, 5000, 0]);
 ok('la caja suma la venta de 6000 + los pagos de la cuenta (la venta anulada no cuenta)');
 
-await falla(rpc(U1, 'anular_cobro_cc', [S_CAJ, CC]), 'PT403');
+await falla(rpc(U1, 'anular_cobro_cc', [S_CAJ, CC]), 'PT428');
 const ac = await rpc(U1, 'anular_cobro_cc', [S_ENC, CC]);
 assert.deepEqual([ac.cuenta.estado, n(ac.cuenta.total_cargos), n(ac.cuenta.total_pagado)], ['ABIERTA', 11000, 0]);
 res = await uno(`select * from cajas_resumen where caja_id = $1`, [CAJA]);
@@ -206,7 +211,7 @@ await falla(rpc(U1, 'eliminar_producto', [S_ENC, PAN]), 'PT409', /Hamburguesa/);
 await rpc(U1, 'eliminar_producto', [S_ENC, CANCHA]);
 ok('no se elimina un componente en uso; el resto se elimina (borrado lógico)');
 
-await falla(rpc(U1, 'ajustar_stock', [S_CAJ, [{ producto_id: STELLA, stock_contado: 5 }]]), 'PT403');
+await falla(rpc(U1, 'ajustar_stock', [S_CAJ, [{ producto_id: STELLA, stock_contado: 5 }]]), 'PT428');
 const aj = await rpc(U1, 'ajustar_stock', [S_ENC, [{ producto_id: STELLA, stock_contado: 5 }, { producto_id: PAN, stock_contado: 49 }]]);
 assert.equal(aj.ajustados, 1);
 assert.equal(await stockDe(STELLA), 5);
@@ -228,6 +233,19 @@ ok('turno vencido: pide el PIN de nuevo');
 await rpc(U1, 'guardar_operador', [E, S_ENC, CAJ, 'Agus', 'cajero', null, false]);
 assert.equal(await rpc(U1, 'iniciar_turno', [E, '2222']), null);
 ok('operador dado de baja: su PIN deja de funcionar');
+
+// La confirmación vence: pasados los 90 segundos, el encargado vuelve a poner su PIN
+await q(`update privado.turnos set confirmado_hasta = now() - interval '1 second'`);
+await falla(rpc(U1, 'eliminar_producto', [S_ENC, PAN]), 'PT428');
+// Un mozo no confirma con su propio PIN; un encargado sí lo autoriza en el turno del mozo
+assert.equal(await rpc(U1, 'confirmar_encargado', [S_MOZO, '3333']), null);
+await rpc(U1, 'confirmar_encargado', [S_MOZO, '1111']);
+await rpc(U1, 'ajustar_stock', [S_MOZO, [{ producto_id: STELLA, stock_contado: 9 }]]);
+const audAjuste = await uno(`select o.nombre as hizo, e.nombre as autorizo from public.auditoria a
+                        join public.operadores o on o.id = a.operador_id join public.operadores e on e.id = a.autorizado_por
+                       where a.accion = 'autorizacion' and a.detalle->>'accion' = 'stock.ajustar' order by a.creado_en desc limit 1`);
+assert.deepEqual([audAjuste.hizo, audAjuste.autorizo], ['Lu', 'Benja']);
+ok('la confirmación vence; un encargado autoriza en el turno de un mozo y queda en la auditoría');
 await q(`delete from privado.intentos_pin`);   // arrancar el conteo de cero
 for (let i = 0; i < 5; i++) await rpc(U1, 'iniciar_turno', [E, '0000']);
 await falla(rpc(U1, 'iniciar_turno', [E, '1111']), 'PT429');

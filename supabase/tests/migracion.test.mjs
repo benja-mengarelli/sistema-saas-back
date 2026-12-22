@@ -217,6 +217,7 @@ await prueba('la app sigue operando sobre lo migrado: PIN, venta en la caja abie
 
     // Una cuenta saldada migrada se puede reabrir (anular su cobro) en la caja abierta
     const ana = await uno(`select id from public.cuentas_corrientes where legacy_id = 'cc-a'`);
+    await rpc(U, 'confirmar_encargado', [sesion, '1111']);   // anular pide el PIN del encargado
     const re = await rpc(U, 'anular_cobro_cc', [sesion, ana.id, null]);
     assert.equal(re.cuenta.estado, 'ABIERTA');
 });
