@@ -104,6 +104,7 @@ await prueba('el reparto del redondeo es el mismo que usaba el back viejo', () =
 // La empresa se crea como en la vida real: desde la app, con la cuenta del local
 const U = '00000000-0000-0000-0000-0000000000aa';
 await q('insert into auth.users values ($1)', [U]);
+await q('insert into privado.limites (user_id, max_empresas) values ($1, 1)', [U]);
 const empresaId = await rpc(U, 'crear_empresa', ['Club Teléfono', 'club_telefono']);
 const resultado = transformar(mongo, { empresaId });
 const avisos = resultado.avisos.map((a) => a.texto).join('\n');

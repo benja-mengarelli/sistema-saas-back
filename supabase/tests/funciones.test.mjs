@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { crearBase, ok } from './_base.mjs';
 
-const { q, uno, rpc, falla, db } = await crearBase();
+const { q, uno, rpc, falla, db, como } = await crearBase();
 const n = (v) => Number(v);
 let k = 0;
 const clave = () => `clave-prueba-${String(++k).padStart(4, '0')}`;
@@ -11,13 +11,40 @@ const stockDe = async (id) => n((await uno(`select stock from productos where id
 
 const U1 = '11111111-1111-1111-1111-111111111111';
 const U2 = '22222222-2222-2222-2222-222222222222';
-await q(`insert into auth.users values ($1), ($2)`, [U1, U2]);
+const U3 = '33333333-3333-3333-3333-333333333333';
+await q(`insert into auth.users values ($1, 'dueno@x.com'), ($2, 'otro@x.com'), ($3, 'caja@x.com')`, [U1, U2, U3]);
+
+console.log('0. Cuentas: dueño y local');
+await falla(rpc(U1, 'crear_empresa', ['Club Telefono', 'club_telefono']), 'PT403', /no puede crear/);
+ok('una cuenta sin límite asignado no puede crear empresas');
+await q(`select privado.fijar_limite('dueno@x.com', 2), privado.fijar_limite('otro@x.com', 1)`);
+assert.deepEqual(await rpc(U1, 'mi_cuenta'), { max_empresas: 2, empresas_propias: 0 });
 
 console.log('1. Empresa y operadores');
 const E = await rpc(U1, 'crear_empresa', ['Club Telefono', 'club_telefono']);
 await falla(rpc(U1, 'crear_empresa', ['Otro', 'club_telefono']), 'PT409');
 ok('la cuenta crea su empresa y queda como miembro; el identificador no se repite');
 const E2 = await rpc(U2, 'crear_empresa', ['Otra', 'otra']);
+await falla(rpc(U2, 'crear_empresa', ['Tercera', 'tercera']), 'PT403', /límite de tu plan \(1/);
+ok('el dueño crea empresas hasta su límite');
+const E3 = await rpc(U1, 'crear_empresa', ['Segunda de U1', 'segunda_u1']);
+assert.equal((await rpc(U1, 'mi_cuenta')).empresas_propias, 2);
+
+await q(`select privado.agregar_miembro('caja@x.com', 'club_telefono')`);
+const vistasLocal = await como(U3, `select id from empresas order by nombre`);
+assert.deepEqual(vistasLocal.map((r) => r.id), [E]);
+assert.equal((await uno(`select rol from miembros where user_id = $1`, [U3])).rol, 'local');
+await falla(rpc(U3, 'crear_empresa', ['De la caja', 'de_la_caja']), 'PT403');
+ok('la cuenta de local ve solo su empresa y no crea empresas');
+const vistasDueno = await como(U1, `select id from empresas`);
+assert.equal(vistasDueno.length, 2);
+assert.ok(!vistasDueno.some((r) => r.id === E2));
+ok('el dueño ve todas sus empresas y ninguna ajena');
+await q(`select privado.quitar_miembro('caja@x.com', 'club_telefono')`);
+assert.equal((await como(U3, `select id from empresas`)).length, 0);
+ok('quitar_miembro le saca el acceso');
+await falla(q(`select privado.agregar_miembro('nadie@x.com', 'club_telefono')`), null, /No hay una cuenta/);
+void E3;
 
 await falla(rpc(U1, 'guardar_operador', [E, null, null, 'Agus', 'cajero', '2222']), 'PT400', /primer operador/);
 const ENC = await rpc(U1, 'guardar_operador', [E, null, null, 'Benja', 'encargado', '1111']);
@@ -74,24 +101,31 @@ assert.equal(n(movInicial.count), 3);
 ok('productos de cada tipo con componentes; el stock inicial queda como ajuste; validaciones');
 
 console.log('\n3. Caja y ventas');
-const vender = (items, pagos, monto = null, s = S_CAJ, c = clave()) => rpc(U1, 'registrar_venta', [s, c, items, pagos, monto]);
+const vender = (items, pagos, monto = null, s = S_CAJ, c = clave(), montos = null) => rpc(U1, 'registrar_venta', [s, c, items, pagos, monto, montos]);
 await falla(vender([{ producto_id: STELLA, cantidad: 1 }], [{ medio: 'EFECTIVO', monto: 3000 }]), 'PT409', /caja abierta/);
 const CAJA = (await rpc(U1, 'abrir_caja', [S_CAJ, 1000])).id;
 await falla(rpc(U1, 'abrir_caja', [S_CAJ, 0]), 'PT409', /Ya hay una caja/);
 ok('sin caja no se vende; una sola caja abierta');
 
-// 1 Combo (10000) + 1 Cancha (20000) = 30000, cobrado 29000; paga 10000 efectivo + 20000 tarjeta → vuelto 1000
+// 1 Combo (10000, productos) + 1 Cancha (20000, alquileres). Productos se cobra 9000 (redondeo −1000)
+// y paga con 10000 en efectivo → vuelto 1000; la cancha se paga 20000 con tarjeta.
+const mixto = [{ producto_id: COMBO, cantidad: 1 }, { producto_id: CANCHA, cantidad: 1 }];
+await falla(vender(mixto, [{ medio: 'EFECTIVO', monto: 30000 }]), 'PT400', /productos o de alquileres/);
+await falla(vender(mixto, [{ medio: 'EFECTIVO', monto: 30000, titular: 'PRODUCTOS' }], 29000), 'PT400', /por separado/);
+await falla(vender(mixto, [{ medio: 'EFECTIVO', monto: 30000, titular: 'PRODUCTOS' }]), 'PT400', /Falta el pago de alquileres/);
+ok('con productos y alquileres cada pago dice de quién es y el redondeo va por parte');
 const c1 = clave();
-const r1 = await vender([{ producto_id: COMBO, cantidad: 1 }, { producto_id: CANCHA, cantidad: 1 }],
-    [{ medio: 'EFECTIVO', monto: 10000 }, { medio: 'TARJETA', monto: 20000 }], 29000, S_CAJ, c1);
+const r1 = await vender(mixto,
+    [{ medio: 'EFECTIVO', monto: 10000, titular: 'PRODUCTOS' }, { medio: 'TARJETA', monto: 20000, titular: 'ALQUILERES' }],
+    null, S_CAJ, c1, { PRODUCTOS: 9000 });
 assert.equal(n(r1.vuelto), 1000);
 assert.equal(n(r1.venta.total), 29000);
 assert.equal(n(r1.venta.ajuste), -1000);
-const it = Object.fromEntries(r1.venta.items.map((i) => [i.nombre, n(i.ajuste)]));
-assert.deepEqual(it, { 'Cancha': -666.67, 'Combo burger': -333.33 });
-const pagos1 = Object.fromEntries(r1.venta.pagos.map((p) => [p.medio, n(p.monto)]));
-assert.deepEqual(pagos1, { EFECTIVO: 9000, TARJETA: 20000 });
-ok('venta con redondeo: vuelto, ajuste repartido por línea y efectivo guardado sin el vuelto');
+const it = Object.fromEntries(r1.venta.items.map((i) => [i.nombre, [i.titular, n(i.ajuste)]]));
+assert.deepEqual(it, { 'Cancha': ['ALQUILERES', 0], 'Combo burger': ['PRODUCTOS', -1000] });
+const pagos1 = Object.fromEntries(r1.venta.pagos.map((p) => [p.medio, [p.titular, n(p.monto)]]));
+assert.deepEqual(pagos1, { EFECTIVO: ['PRODUCTOS', 9000], TARJETA: ['ALQUILERES', 20000] });
+ok('venta mixta: el redondeo de productos queda en productos, cada pago con su titular, efectivo sin el vuelto');
 assert.deepEqual([await stockDe(STELLA), await stockDe(PAN), await stockDe(MED)], [9, 49, 19]);
 assert.equal(r1.stock.length, 3);
 ok('el combo descuenta sus componentes, y el elaborado los suyos (Stella, Pan, Medallón)');
@@ -149,7 +183,7 @@ assert.equal(await stockDe(STELLA), 7);
 ok('devolución parcial: baja la deuda y el stock vuelve');
 
 const fin = (monto, c = clave()) => rpc(U1, 'finalizar_cc', [S_CAJ, CC, c, monto]);
-await falla(fin(10000), 'PT400', /Faltan 5000/);
+await falla(fin(10000), 'PT400', /faltan 5000/i);
 await pagar('TRANSFERENCIA', 5000);
 const f = await fin(10000);   // 11000 consumido, cobra 10000 (redondeo -1000)
 assert.equal(f.venta.estado, 'COMPLETADO');
@@ -256,5 +290,59 @@ await db.exec('reset role');
 ok('el front no puede llamar a las funciones internas');
 assert.equal((await rpc(U2, 'iniciar_turno', [E2, '1111'])), null);
 ok('el PIN de una empresa no abre turno en otra');
+
+console.log('\n8. Titulares e invitación');
+await q(`delete from privado.intentos_pin`);
+await rpc(U1, 'confirmar_encargado', [S_ENC, '1111']);
+const CAJA2 = (await rpc(U1, 'abrir_caja', [S_ENC, 0])).id;
+const PADEL = (await crear({ nombre: 'Pádel', tipo: 'ALQUILER', precio_venta: 40000 })).id;
+await falla(crear({ nombre: 'Mal', tipo: 'COMBO', precio_venta: 1000, precio_alquiler: 2000,
+    componentes: [{ componente_id: STELLA, cantidad: 1 }] }), 'PT400', /no puede superar/);
+// 12 hamburguesas + pádel = 50000, de los cuales 40000 son del alquiler
+const PROMO = (await crear({ nombre: 'Promo pádel', tipo: 'COMBO', precio_venta: 50000, precio_alquiler: 40000,
+    componentes: [{ componente_id: BURGER, cantidad: 12 }, { componente_id: PADEL, cantidad: 1 }] })).id;
+const panAntes = await stockDe(PAN);
+const v8 = await vender([{ producto_id: PROMO, cantidad: 1 }],
+    [{ medio: 'EFECTIVO', monto: 10000, titular: 'PRODUCTOS' }, { medio: 'TRANSFERENCIA', monto: 40000, titular: 'ALQUILERES' }], null, S_ENC);
+assert.deepEqual(v8.venta.items.map((i) => [i.titular, n(i.subtotal), i.mueve_stock]).sort(),
+    [['ALQUILERES', 40000, false], ['PRODUCTOS', 10000, true]]);
+assert.equal(await stockDe(PAN), panAntes - 12);
+ok('combo mixto: se parte en dos líneas (10000 productos / 40000 alquiler) y el stock sale una sola vez');
+const an8 = await rpc(U1, 'anular_venta', [S_ENC, v8.venta.id]);
+assert.equal(await stockDe(PAN), panAntes);
+void an8;
+ok('al anularlo el stock vuelve una sola vez');
+
+// Invitación: solo encargado, en $0, descuenta stock
+await q(`update privado.turnos set confirmado_hasta = null`);
+await falla(rpc(U1, 'registrar_venta', [S_MOZO, clave(), [{ producto_id: STELLA, cantidad: 1 }], null, null, null, true]), 'PT428');
+const stellaAntes = await stockDe(STELLA);
+await rpc(U1, 'confirmar_encargado', [S_ENC, '1111']);
+const inv = await rpc(U1, 'registrar_venta', [S_ENC, clave(), [{ producto_id: STELLA, cantidad: 2 }, { producto_id: PADEL, cantidad: 1 }], null, null, null, true]);
+assert.deepEqual([n(inv.venta.total), inv.venta.invitacion, inv.venta.pagos.length], [0, true, 0]);
+assert.equal(await stockDe(STELLA), stellaAntes - 2);
+ok('invitación: el encargado la registra en $0, sin pagos, y el stock baja');
+
+// Cuenta corriente con productos y alquileres
+const g8 = await rpc(U1, 'cargar_cc', [S_ENC, clave(), [{ producto_id: STELLA, cantidad: 1 }, { producto_id: PADEL, cantidad: 1 }], null, 'Cancha 1 20hs']);
+const CC8 = g8.cuenta.id;
+assert.deepEqual([n(g8.cuenta.cargos_productos), n(g8.cuenta.cargos_alquileres)], [3500, 40000]);
+await falla(rpc(U1, 'pagar_cc', [S_ENC, CC8, clave(), 'EFECTIVO', 1000]), 'PT400', /productos o de alquileres/);
+await falla(rpc(U1, 'pagar_cc', [S_ENC, CC8, clave(), 'EFECTIVO', 5000, 'PRODUCTOS']), 'PT400', /saldo de productos/);
+await rpc(U1, 'pagar_cc', [S_ENC, CC8, clave(), 'EFECTIVO', 3000, 'PRODUCTOS']);
+await rpc(U1, 'pagar_cc', [S_ENC, CC8, clave(), 'TRANSFERENCIA', 38000, 'ALQUILERES']);
+await falla(rpc(U1, 'finalizar_cc', [S_ENC, CC8, clave()]), 'PT400', /Productos: faltan 500/);
+const f8 = await rpc(U1, 'finalizar_cc', [S_ENC, CC8, clave(), null, { PRODUCTOS: 3000, ALQUILERES: 38000 }]);
+const aj8 = {};
+for (const i of f8.venta.items) aj8[i.titular] = (aj8[i.titular] || 0) + n(i.ajuste);
+assert.deepEqual(aj8, { PRODUCTOS: -500, ALQUILERES: -2000 });
+ok('cuenta mixta: pagos por titular, y al finalizar cada parte tiene su propio redondeo');
+
+const r8 = await uno(`select * from cajas_resumen where caja_id = $1`, [CAJA2]);
+assert.deepEqual(
+    [r8.productos_efectivo, r8.productos_transferencia, r8.productos_descuentos, r8.productos_invitado,
+     r8.alquileres_efectivo, r8.alquileres_transferencia, r8.alquileres_descuentos, r8.alquileres_invitado, r8.descuentos].map(Number),
+    [3000, 0, 500, 7000, 0, 38000, 2000, 40000, 2500]);
+ok('la caja separa por titular: efectivo, transferencia, descuentos e invitaciones (la venta anulada no cuenta)');
 
 console.log('\nTODO OK');
