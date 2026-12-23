@@ -345,4 +345,48 @@ assert.deepEqual(
     [3000, 0, 500, 7000, 0, 38000, 2000, 40000, 2500]);
 ok('la caja separa por titular: efectivo, transferencia, descuentos e invitaciones (la venta anulada no cuenta)');
 
+console.log('\n9. Mesas');
+await q(`delete from privado.intentos_pin`);
+const M_MOZO = await turno('3333');
+await rpc(U1, 'confirmar_encargado', [S_ENC, '1111']);
+await rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Agus', 'cajero', '4444']);
+const M_CAJ = await turno('4444');
+assert.ok(M_MOZO && M_CAJ);
+const mesa = (m, items, s = M_MOZO, c = clave()) => rpc(U1, 'cargar_cc', [s, c, items, null, null, m]);
+const m1 = await mesa(5, [{ producto_id: STELLA, cantidad: 2 }]);
+assert.deepEqual([m1.cuenta.mesa, m1.cuenta.cliente, m1.cuenta.abierta_por_nombre, n(m1.cuenta.saldo)], [5, 'Mesa 5', 'Lu', 7000]);
+const m2 = await mesa(5, [{ producto_id: STELLA, cantidad: 1 }], M_CAJ);
+assert.equal(m2.cuenta.id, m1.cuenta.id);
+assert.equal(n(m2.cuenta.saldo), 10500);
+const tandas = await q(`select o.nombre from ventas v join operadores o on o.id = v.operador_id
+                        where v.cuenta_corriente_id = $1 order by o.nombre`, [m1.cuenta.id]);
+assert.deepEqual(tandas.map((t) => t.nombre).sort(), ['Agus', 'Lu']);
+ok('la primera tanda abre la mesa a nombre del mozo; la segunda se suma y queda a nombre de quien la cargó');
+await falla(mesa(31, [{ producto_id: STELLA, cantidad: 1 }]), 'PT400', /del 1 al 30/);
+ok('solo existen las mesas configuradas (30)');
+
+await falla(rpc(U1, 'cobrar_cc', [M_MOZO, m1.cuenta.id, clave(), [{ medio: 'EFECTIVO', monto: 20000 }]]), 'PT428');
+await rpc(U1, 'pagar_cc', [M_CAJ, m1.cuenta.id, clave(), 'EFECTIVO', 2500]);
+await falla(rpc(U1, 'cobrar_cc', [M_CAJ, m1.cuenta.id, clave(), [{ medio: 'EFECTIVO', monto: 5000 }]]), 'PT400', /faltan 3000/);
+const cm = clave();
+const cob1 = await rpc(U1, 'cobrar_cc', [M_CAJ, m1.cuenta.id, cm, [{ medio: 'EFECTIVO', monto: 10000 }], 10000]);
+assert.deepEqual([n(cob1.venta.total), n(cob1.vuelto)], [10000, 2500]);
+const pm = await q(`select medio, monto from cc_pagos where cuenta_id = $1 and anulado_en is null order by monto`, [m1.cuenta.id]);
+assert.deepEqual(pm.map((x) => n(x.monto)), [2500, 7500]);
+assert.equal((await rpc(U1, 'cobrar_cc', [M_CAJ, m1.cuenta.id, cm, [{ medio: 'EFECTIVO', monto: 10000 }], 10000])).repetida, true);
+ok('cobrar directo: respeta el pago parcial, cobra lo que falta (con redondeo y vuelto) y finaliza en un paso');
+
+const m3 = await mesa(5, [{ producto_id: STELLA, cantidad: 1 }]);
+assert.notEqual(m3.cuenta.id, m1.cuenta.id);
+ok('cobrada la mesa, se libera: la próxima tanda abre una cuenta nueva');
+
+const m4 = await mesa(6, [{ producto_id: STELLA, cantidad: 1 }, { producto_id: PADEL, cantidad: 1 }]);
+const c4 = await rpc(U1, 'cobrar_cc', [M_CAJ, m4.cuenta.id, clave(),
+    [{ medio: 'EFECTIVO', monto: 5000, titular: 'PRODUCTOS' }, { medio: 'TRANSFERENCIA', monto: 40000, titular: 'ALQUILERES' }],
+    null, { PRODUCTOS: 3000, ALQUILERES: 40000 }]);
+assert.deepEqual([n(c4.venta.total), n(c4.vuelto)], [43000, 2000]);
+assert.deepEqual(c4.venta.pagos.map((x) => [x.titular, x.medio, n(x.monto)]).sort(),
+    [['ALQUILERES', 'TRANSFERENCIA', 40000], ['PRODUCTOS', 'EFECTIVO', 3000]]);
+ok('mesa mixta: cada titular cobra lo suyo, con su redondeo, en un solo paso');
+
 console.log('\nTODO OK');
