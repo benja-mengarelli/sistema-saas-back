@@ -217,7 +217,7 @@ ok('una devolución que dejaría saldo a favor se rechaza y no cambia nada');
 console.log('\n5. Cierre de caja');
 await rpc(U1, 'movimiento_caja', [S_CAJ, 'EGRESO', 'EFECTIVO', 500, 'hielo']);
 // En el cajón: 1000 inicial + 6000 venta − 500 hielo = 6500. Queda 4500 y se retiran 2000 → sin diferencia
-const cierre = await rpc(U1, 'cerrar_caja', [S_CAJ, 4500, 2000]);
+const cierre = await rpc(U1, 'cerrar_caja', [S_CAJ, 4500, 2000, 0]);
 assert.deepEqual([n(cierre.efectivo_esperado), n(cierre.diferencia), cierre.estado], [4500, 0, 'cerrada']);
 const vendidoCierre = await q(`select p.nombre, mi.cantidad from movimiento_items mi
     join movimientos_stock m on m.id = mi.movimiento_id join productos p on p.id = mi.producto_id
@@ -388,5 +388,25 @@ assert.deepEqual([n(c4.venta.total), n(c4.vuelto)], [43000, 2000]);
 assert.deepEqual(c4.venta.pagos.map((x) => [x.titular, x.medio, n(x.monto)]).sort(),
     [['ALQUILERES', 'TRANSFERENCIA', 40000], ['PRODUCTOS', 'EFECTIVO', 3000]]);
 ok('mesa mixta: cada titular cobra lo suyo, con su redondeo, en un solo paso');
+
+console.log('\n10. Retiro por dueño y eliminar operadores');
+const enCajon = n((await uno(`select efectivo_en_cajon from cajas_resumen where caja_id = $1`, [CAJA2])).efectivo_en_cajon);
+await falla(rpc(U1, 'cerrar_caja', [M_CAJ, 0, -1, 0]), 'PT400', /mayores o iguales/);
+const cierre2 = await rpc(U1, 'cerrar_caja', [M_CAJ, enCajon - 3000, 2000, 1000]);
+assert.deepEqual([n(cierre2.retirado_productos), n(cierre2.retirado_alquileres), n(cierre2.efectivo_retirado), n(cierre2.diferencia)],
+    [2000, 1000, 3000, 0]);
+ok('al cerrar, cada dueño anota su retiro; el total retirado es la suma y la diferencia cierra');
+
+await rpc(U1, 'confirmar_encargado', [S_ENC, '1111']);
+const AGUS2 = (await uno(`select id from operadores where nombre = 'Agus' and activo`)).id;
+await falla(rpc(U1, 'eliminar_operador', [E, S_ENC, ENC]), 'PT409', /vos mismo/);
+await rpc(U1, 'eliminar_operador', [E, S_ENC, AGUS2]);
+assert.equal(await rpc(U1, 'iniciar_turno', [E, '4444']), null);
+await falla(rpc(U1, 'cerrar_caja', [M_CAJ, 0, 0, 0]), 'PT401');
+await falla(rpc(U1, 'guardar_operador', [E, S_ENC, AGUS2, 'Agus', 'cajero', null, true]), 'PT404');
+const listados = await como(U1, `select id from operadores where eliminado_en is null and empresa_id = '${E}'`);
+assert.ok(!listados.some((o) => o.id === AGUS2));
+await rpc(U1, 'guardar_operador', [E, S_ENC, null, 'Nuevo', 'cajero', '4444']);
+ok('eliminar operador: no puede entrar, no se puede reactivar, deja de listarse y libera su PIN; nadie se elimina a sí mismo');
 
 console.log('\nTODO OK');
